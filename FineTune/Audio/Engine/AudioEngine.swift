@@ -320,12 +320,12 @@ final class AudioEngine {
             guard let self else { return }
             guard let deviceUID = self.deviceMonitor.outputDevices.first(where: { $0.id == deviceID })?.uid else { return }
             let loudnessEnabled = self.settingsManager.appSettings.loudnessCompensationEnabled
+            let softwareGain = self.softwareOutputGain(for: deviceID)
             for (_, tap) in self.taps {
                 if tap.currentDeviceUID == deviceUID {
                     tap.currentDeviceVolume = newVolume
-                    if tap.currentDeviceUIDs.count == 1,
-                       self.outputVolumeBackend(for: deviceID) == .software {
-                        tap.volume = self.effectiveVolume(for: tap.app.id, deviceUIDs: tap.currentDeviceUIDs)
+                    if tap.currentDeviceUIDs.count == 1, let softwareGain {
+                        tap.volume = self.appGain(for: tap.app.id) * softwareGain
                     }
                     tap.updateLoudnessCompensation(
                         volume: self.effectiveLoudnessVolume(for: tap),
@@ -338,12 +338,12 @@ final class AudioEngine {
         deviceVolumeMonitor.onMuteChanged = { [weak self] deviceID, isMuted in
             guard let self else { return }
             guard let deviceUID = self.deviceMonitor.outputDevices.first(where: { $0.id == deviceID })?.uid else { return }
+            let softwareGain = self.softwareOutputGain(for: deviceID)
             for (_, tap) in self.taps {
                 if tap.currentDeviceUID == deviceUID {
                     tap.isDeviceMuted = isMuted
-                    if tap.currentDeviceUIDs.count == 1,
-                       self.outputVolumeBackend(for: deviceID) == .software {
-                        tap.volume = self.effectiveVolume(for: tap.app.id, deviceUIDs: tap.currentDeviceUIDs)
+                    if tap.currentDeviceUIDs.count == 1, let softwareGain {
+                        tap.volume = self.appGain(for: tap.app.id) * softwareGain
                     }
                 }
             }
@@ -406,7 +406,7 @@ final class AudioEngine {
     /// that waste CPU on silent identity-processed audio (#245).
     var apps: [AudioApp] {
         processMonitor.activeApps
-            .filter { $0.processObjectIDs.contains { $0.readProcessIsRunning() } }
+            .filter { processMonitor.isStreaming($0) }
     }
 
     // MARK: - Displayable Apps (Active + Pinned Inactive)
@@ -679,16 +679,26 @@ final class AudioEngine {
     /// device's software gain; multi-destination routing keeps `appGain` alone
     /// because per-device software gain has no unambiguous meaning across fan-out.
     private func effectiveVolume(for pid: pid_t, deviceUIDs: [String]? = nil) -> Float {
-        let appGain = volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
-
         guard let resolvedUIDs = deviceUIDs, resolvedUIDs.count == 1,
               let primaryUID = resolvedUIDs.first,
               let device = deviceMonitor.device(for: primaryUID),
-              outputVolumeBackend(for: device.id) == .software else {
-            return appGain
+              let softwareGain = softwareOutputGain(for: device.id) else {
+            return appGain(for: pid)
         }
 
-        return appGain * deviceVolumeMonitor.outputProcessingGain(for: device.id)
+        return appGain(for: pid) * softwareGain
+    }
+
+    private func appGain(for pid: pid_t) -> Float {
+        volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
+    }
+
+    /// Gain FineTune applies on behalf of a device with no volume control of its own, or `nil`
+    /// when the device handles its volume. Queries Core Audio, so when updating many taps on
+    /// one device, call this once rather than per tap.
+    private func softwareOutputGain(for deviceID: AudioDeviceID) -> Float? {
+        guard outputVolumeBackend(for: deviceID) == .software else { return nil }
+        return deviceVolumeMonitor.outputProcessingGain(for: deviceID)
     }
 
     /// Estimated listening level for loudness compensation: device volume × per-app slider.
@@ -733,10 +743,7 @@ final class AudioEngine {
     }
 
     func isAudibleNow(bundleID: String) -> Bool {
-        guard let app = apps.first(where: { $0.bundleID == bundleID }) else {
-            return false
-        }
-        return app.processObjectIDs.contains { $0.readProcessIsRunning() }
+        apps.contains { $0.bundleID == bundleID }
     }
 
     func setMute(for app: AudioApp, to muted: Bool) {
@@ -1923,8 +1930,7 @@ final class AudioEngine {
                     // Only health-check apps that are actively streaming (isRunning=true).
                     // Paused apps can still be present in activeApps for proactive tap setup,
                     // but no callbacks while paused is normal — not a health signal.
-                    let isActivelyStreaming = self.apps.first { $0.id == pid }?
-                        .processObjectIDs.contains { $0.readProcessIsRunning() } ?? false
+                    let isActivelyStreaming = self.apps.contains { $0.id == pid }
                     guard isActivelyStreaming else {
                         consecutiveMisses[pid] = 0
                         continue

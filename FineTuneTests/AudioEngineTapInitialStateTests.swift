@@ -111,6 +111,8 @@ final class RecordingProcessTapController: ProcessTapControlling {
 @MainActor
 final class StubProcessMonitor: AudioProcessMonitoring {
     var activeApps: [AudioApp] = []
+    var streamingPIDs: Set<pid_t> = []
+    func isStreaming(_ app: AudioApp) -> Bool { streamingPIDs.contains(app.id) }
     var onAppsChanged: (([AudioApp]) -> Void)?
     func start() {}
     func stop() {}
