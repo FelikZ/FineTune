@@ -23,7 +23,7 @@ import os
 
 @MainActor
 final class ProcessTapController: ProcessTapControlling {
-    let app: AudioApp
+    private(set) var app: AudioApp
     private let logger: Logger
     // Note: This queue is passed to AudioDeviceCreateIOProcIDWithBlock but the actual
     // audio callback runs on CoreAudio's real-time HAL I/O thread, not this queue.
@@ -734,7 +734,7 @@ final class ProcessTapController: ProcessTapControlling {
             guard primaryResources.tapDescription != nil else {
                 throw CrossfadeError.noTapDescription
             }
-            try await performDestructiveDeviceSwitch(to: primaryDeviceUID, allDeviceUIDs: newDeviceUIDs, sourceAlreadySilent: true)
+            try await performDestructiveDeviceSwitch(to: primaryDeviceUID, allDeviceUIDs: newDeviceUIDs, sourceAlreadySilent: true, autoEQProfile: autoEQProfile)
         } else {
             crossfadeTask?.cancel()
             crossfadeTask = Task {
@@ -760,6 +760,31 @@ final class ProcessTapController: ProcessTapControlling {
 
         let endTime = CFAbsoluteTimeGetCurrent()
         logger.info("[UPDATE] === END === Total time: \((endTime - startTime) * 1000)ms")
+    }
+
+    func updateProcesses(from newApp: AudioApp) -> Bool {
+        for resources in [primaryResources, secondaryResources] where resources.tapID.isValid {
+            guard let description = resources.tapDescription else { return false }
+            description.processes = newApp.processObjectIDs
+
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyDescription,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var value = description
+            let size = UInt32(MemoryLayout<CATapDescription>.size)
+            let err = withUnsafeMutablePointer(to: &value) {
+                AudioObjectSetPropertyData(resources.tapID, &address, 0, nil, size, $0)
+            }
+            guard err == noErr else {
+                logger.warning("Failed to update processes on tap #\(resources.tapID): \(err)")
+                return false
+            }
+        }
+        app = newApp
+        logger.info("Tap for \(newApp.name) now covers \(newApp.processObjectIDs.count) process object(s)")
+        return true
     }
 
     /// Refreshes the process tap source (stream-specific ↔ stereo mixdown) without changing

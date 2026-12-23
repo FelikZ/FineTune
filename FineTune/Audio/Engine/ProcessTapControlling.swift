@@ -17,6 +17,9 @@ protocol ProcessTapControlling: AnyObject, Sendable {
     var currentDeviceUIDs: [String] { get }
 
     func activate(initial: TapInitialState) throws
+    /// Retargets the live tap at `app`'s current process objects without interrupting audio.
+    /// Returns false if the tap could not be updated and must be recreated.
+    func updateProcesses(from app: AudioApp) -> Bool
     func invalidate()
     func invalidateAsync() async
     func updateEQSettings(_ settings: EQSettings)

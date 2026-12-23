@@ -23,6 +23,7 @@ final class RecordingProcessTapController: ProcessTapControlling {
         case updateLoudnessCompensation(volume: Float, enabled: Bool)
         case updateLoudnessEqualization(LoudnessEqualizerSettings)
         case invalidate
+        case updateProcesses([AudioObjectID])
     }
 
     /// Plain snapshot of `TapInitialState` so test asserts don't depend on
@@ -46,7 +47,9 @@ final class RecordingProcessTapController: ProcessTapControlling {
         }
     }
 
-    let app: AudioApp
+    private(set) var app: AudioApp
+    var canUpdateProcesses = true
+    private(set) var lastSwitchTreatedSourceAsSilent: Bool?
     private(set) var events: [Event] = []
 
     // Mutable surface — recorded as plain property writes (not events).
@@ -72,6 +75,13 @@ final class RecordingProcessTapController: ProcessTapControlling {
         events.append(.invalidate)
     }
 
+    func updateProcesses(from app: AudioApp) -> Bool {
+        guard canUpdateProcesses else { return false }
+        self.app = app
+        events.append(.updateProcesses(app.processObjectIDs))
+        return true
+    }
+
     func updateEQSettings(_ settings: EQSettings) {
         events.append(.updateEQSettings(settings))
     }
@@ -94,6 +104,7 @@ final class RecordingProcessTapController: ProcessTapControlling {
 
     func switchDevice(to newDeviceUID: String, preferredTapSourceDeviceUID: String?, sourceDeviceDead: Bool, autoEQProfile: AutoEQProfile?) async throws {
         currentDeviceUIDs = [newDeviceUID]
+        lastSwitchTreatedSourceAsSilent = sourceDeviceDead
     }
 
     func updateDevices(to newDeviceUIDs: [String], preferredTapSourceDeviceUID: String?, sourceDeviceDead: Bool, autoEQProfile: AutoEQProfile?) async throws {
@@ -126,6 +137,7 @@ private struct Fixture {
     let settings: SettingsManager
     let deviceMonitor: MockAudioDeviceMonitor
     let deviceVolume: MockDeviceVolumeProviding
+    let processMonitor: StubProcessMonitor
     let app: AudioApp
     let device: AudioDevice
     let lastTap: () -> RecordingProcessTapController?
@@ -194,6 +206,7 @@ private func makeFixture(
         settings: settings,
         deviceMonitor: deviceMonitor,
         deviceVolume: mockVolume,
+        processMonitor: processMonitor,
         app: app,
         device: device,
         lastTap: { box.last }
@@ -338,15 +351,81 @@ struct AudioEngineTapInitialStateTests {
         #expect(snap.autoEQProfileID == nil)
     }
 
-    @Test("non-streaming monitor-reported app is excluded from apps and not pre-tapped")
-    func silentAppIsNotTappedBeforePlayback() throws {
+    // MARK: Tap lifetime for silent apps (#273)
+
+    @Test("Silent app is tapped at its saved volume before playback, but stays out of the UI")
+    func silentAppIsTappedBeforePlayback() throws {
         let fix = makeFixture()
         fix.deviceVolume.defaultDeviceUID = fix.device.uid
+        fix.engine.volumeState.setVolume(for: fix.app.id, to: 0.4, identifier: fix.app.persistenceIdentifier)
+
+        fix.engine.applyPersistedSettings()
+
+        let tap = try #require(fix.lastTap())
+        #expect(abs(tap.volume - 0.4) < 1e-6)
+        #expect(fix.engine.displayableApps.isEmpty)
+    }
+
+    @Test("Ignored silent app is not pre-tapped")
+    func ignoredSilentAppIsNotTapped() {
+        let fix = makeFixture()
+        fix.deviceVolume.defaultDeviceUID = fix.device.uid
+        fix.engine.ignoreApp(fix.app)
 
         fix.engine.applyPersistedSettings()
 
         #expect(fix.lastTap() == nil)
-        #expect(fix.engine.displayableApps.isEmpty)
+    }
+
+    @Test("New process objects are added to the existing tap instead of replacing it")
+    func changedProcessesUpdateExistingTap() throws {
+        let fix = makeFixture()
+        fix.deviceVolume.defaultDeviceUID = fix.device.uid
+        fix.engine.applyPersistedSettings()
+        let tap = try #require(fix.lastTap())
+
+        fix.processMonitor.activeApps = [fix.app.withProcesses([4_000_000_001])]
+        fix.engine.applyPersistedSettings()
+        fix.engine.applyPersistedSettings()
+
+        #expect(fix.lastTap() === tap)
+        #expect(tap.events.filter { $0 == .updateProcesses([4_000_000_001]) }.count == 1)
+        #expect(!tap.events.contains(.invalidate))
+    }
+
+    @Test("Tap is recreated when its processes cannot be updated in place")
+    func failedProcessUpdateRecreatesTap() throws {
+        let fix = makeFixture()
+        fix.deviceVolume.defaultDeviceUID = fix.device.uid
+        fix.engine.applyPersistedSettings()
+        let oldTap = try #require(fix.lastTap())
+        oldTap.canUpdateProcesses = false
+
+        fix.processMonitor.activeApps = [fix.app.withProcesses([4_000_000_001])]
+        fix.engine.applyPersistedSettings()
+
+        let newTap = try #require(fix.lastTap())
+        #expect(newTap !== oldTap)
+        #expect(oldTap.events.contains(.invalidate))
+        #expect(newTap.app.processObjectIDs == [4_000_000_001])
+    }
+
+    @Test("Idle tap follows a default-device change without a crossfade")
+    func idleTapFollowsDefaultDevice() async throws {
+        let fix = makeFixture()
+        fix.deviceVolume.defaultDeviceUID = fix.device.uid
+        fix.engine.applyPersistedSettings()
+        let tap = try #require(fix.lastTap())
+        let second = AudioDevice(id: AudioDeviceID(100), uid: "uid-second", name: "Second", icon: nil, supportsAutoEQ: false)
+        fix.deviceMonitor.addOutputDevice(second)
+
+        _ = fix.engine.setDefaultOutputDevice(second.id)
+        for _ in 0..<100 where tap.currentDeviceUID != second.uid {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(tap.currentDeviceUID == second.uid)
+        #expect(tap.lastSwitchTreatedSourceAsSilent == true)
     }
 
     // MARK: Ordering / post-activation behaviour
@@ -403,7 +482,7 @@ struct AudioEngineTapInitialStateTests {
             case .updateEQSettings, .updateAutoEQProfile, .setAutoEQPreampEnabled,
                  .updateLoudnessCompensation, .updateLoudnessEqualization:
                 Issue.record("Pre-activate mutation breaks the apply-initial-state contract: \(event)")
-            case .activate, .invalidate:
+            case .activate, .invalidate, .updateProcesses:
                 break
             }
         }
@@ -442,6 +521,12 @@ struct AudioEngineTapInitialStateTests {
 }
 
 // MARK: - Helpers
+
+private extension AudioApp {
+    func withProcesses(_ ids: [AudioObjectID]) -> AudioApp {
+        AudioApp(id: id, processObjectIDs: ids, name: name, icon: icon, bundleID: bundleID)
+    }
+}
 
 @MainActor
 private func capturedInitial(_ fix: Fixture) -> RecordingProcessTapController.TapInitialStateSnapshot? {
