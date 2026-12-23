@@ -320,12 +320,12 @@ final class AudioEngine {
             guard let self else { return }
             guard let deviceUID = self.deviceMonitor.outputDevices.first(where: { $0.id == deviceID })?.uid else { return }
             let loudnessEnabled = self.settingsManager.appSettings.loudnessCompensationEnabled
+            let softwareGain = self.softwareOutputGain(for: deviceID)
             for (_, tap) in self.taps {
                 if tap.currentDeviceUID == deviceUID {
                     tap.currentDeviceVolume = newVolume
-                    if tap.currentDeviceUIDs.count == 1,
-                       self.outputVolumeBackend(for: deviceID) == .software {
-                        tap.volume = self.effectiveVolume(for: tap.app.id, deviceUIDs: tap.currentDeviceUIDs)
+                    if tap.currentDeviceUIDs.count == 1, let softwareGain {
+                        tap.volume = self.appGain(for: tap.app.id) * softwareGain
                     }
                     tap.updateLoudnessCompensation(
                         volume: self.effectiveLoudnessVolume(for: tap),
@@ -338,12 +338,12 @@ final class AudioEngine {
         deviceVolumeMonitor.onMuteChanged = { [weak self] deviceID, isMuted in
             guard let self else { return }
             guard let deviceUID = self.deviceMonitor.outputDevices.first(where: { $0.id == deviceID })?.uid else { return }
+            let softwareGain = self.softwareOutputGain(for: deviceID)
             for (_, tap) in self.taps {
                 if tap.currentDeviceUID == deviceUID {
                     tap.isDeviceMuted = isMuted
-                    if tap.currentDeviceUIDs.count == 1,
-                       self.outputVolumeBackend(for: deviceID) == .software {
-                        tap.volume = self.effectiveVolume(for: tap.app.id, deviceUIDs: tap.currentDeviceUIDs)
+                    if tap.currentDeviceUIDs.count == 1, let softwareGain {
+                        tap.volume = self.appGain(for: tap.app.id) * softwareGain
                     }
                 }
             }
@@ -401,12 +401,22 @@ final class AudioEngine {
         }
     }
 
-    /// Active audio apps that are actively streaming (isRunning=true).
-    /// Non-streaming apps are excluded to avoid creating unnecessary taps
-    /// that waste CPU on silent identity-processed audio (#245).
+    /// Apps that are actively streaming (isRunning=true). Drives the UI and user-facing
+    /// lookups. Tap lifecycle must use `tappableApps` instead.
     var apps: [AudioApp] {
+        tappableApps.filter(isStreaming)
+    }
+
+    /// Every app with a Core Audio process object, streaming or not. Taps are created before
+    /// playback and kept through silence: a tap built in response to isRunning always arrives
+    /// after the first buffers, which then play unprocessed at full volume (#273).
+    /// Idle taps are cheap because the aggregate waits for audio (kAudioAggregateDeviceTapAutoStartKey).
+    private var tappableApps: [AudioApp] {
         processMonitor.activeApps
-            .filter { $0.processObjectIDs.contains { $0.readProcessIsRunning() } }
+    }
+
+    private func isStreaming(_ app: AudioApp) -> Bool {
+        processMonitor.isStreaming(app)
     }
 
     // MARK: - Displayable Apps (Active + Pinned Inactive)
@@ -679,16 +689,26 @@ final class AudioEngine {
     /// device's software gain; multi-destination routing keeps `appGain` alone
     /// because per-device software gain has no unambiguous meaning across fan-out.
     private func effectiveVolume(for pid: pid_t, deviceUIDs: [String]? = nil) -> Float {
-        let appGain = volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
-
         guard let resolvedUIDs = deviceUIDs, resolvedUIDs.count == 1,
               let primaryUID = resolvedUIDs.first,
               let device = deviceMonitor.device(for: primaryUID),
-              outputVolumeBackend(for: device.id) == .software else {
-            return appGain
+              let softwareGain = softwareOutputGain(for: device.id) else {
+            return appGain(for: pid)
         }
 
-        return appGain * deviceVolumeMonitor.outputProcessingGain(for: device.id)
+        return appGain(for: pid) * softwareGain
+    }
+
+    private func appGain(for pid: pid_t) -> Float {
+        volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
+    }
+
+    /// Gain FineTune applies on behalf of a device with no volume control of its own, or `nil`
+    /// when the device handles its volume. Queries Core Audio, so when updating many taps on
+    /// one device, call this once rather than per tap.
+    private func softwareOutputGain(for deviceID: AudioDeviceID) -> Float? {
+        guard outputVolumeBackend(for: deviceID) == .software else { return nil }
+        return deviceVolumeMonitor.outputProcessingGain(for: deviceID)
     }
 
     /// Estimated listening level for loudness compensation: device volume × per-app slider.
@@ -733,10 +753,7 @@ final class AudioEngine {
     }
 
     func isAudibleNow(bundleID: String) -> Bool {
-        guard let app = apps.first(where: { $0.bundleID == bundleID }) else {
-            return false
-        }
-        return app.processObjectIDs.contains { $0.readProcessIsRunning() }
+        apps.contains { $0.bundleID == bundleID }
     }
 
     func setMute(for app: AudioApp, to muted: Bool) {
@@ -1092,7 +1109,7 @@ final class AudioEngine {
         // tap activations can apply correction synchronously inside activate(initial:)
         // instead of falling back to the async resolve path. Imported profiles are
         // already loaded by AutoEQProfileManager.init.
-        let selectedProfileIDs: Set<String> = Set(apps.compactMap { app -> String? in
+        let selectedProfileIDs: Set<String> = Set(tappableApps.compactMap { app -> String? in
             let deviceUID = appDeviceRouting[app.id] ?? deviceVolumeMonitor.defaultDeviceUID
             guard let deviceUID, let selection = settingsManager.getAutoEQSelection(for: deviceUID) else { return nil }
             return selection.isEnabled ? selection.profileID : nil
@@ -1104,7 +1121,14 @@ final class AudioEngine {
             }
         }
 
-        for app in apps {
+        // Creating a tap blocks for ~50 ms, so apps that are already audible go first.
+        let candidates = tappableApps
+        let streamingPIDs = Set(candidates.filter(isStreaming).map(\.id))
+        let ordered = candidates.filter { streamingPIDs.contains($0.id) }
+            + candidates.filter { !streamingPIDs.contains($0.id) }
+
+        for app in ordered {
+            syncTapProcesses(for: app)
             guard !appliedPIDs.contains(app.id) else { continue }
             guard !settingsManager.isIgnored(app.persistenceIdentifier) else { continue }
 
@@ -1220,6 +1244,21 @@ final class AudioEngine {
         }
     }
 
+    /// Points an existing tap at the app's current process objects. Browsers replace their audio
+    /// helper while running, and a long-lived tap would otherwise miss the new helper entirely.
+    /// Drops the tap when it can't be updated, so the caller recreates it.
+    private func syncTapProcesses(for app: AudioApp) {
+        guard let tap = taps[app.id] else { return }
+        let isSameApp = tap.app.bundleID == app.bundleID
+        if isSameApp && tap.app.processObjectIDs == app.processObjectIDs { return }
+        if isSameApp && tap.updateProcesses(from: app) { return }
+
+        logger.info("Recreating tap for \(app.name): process objects changed")
+        taps.removeValue(forKey: app.id)
+        tap.invalidate()
+        appliedPIDs.remove(app.id)
+    }
+
     private func ensureTapExists(for app: AudioApp, deviceUID: String) {
         guard taps[app.id] == nil else { return }
         guard permission.status == .authorized else { return }
@@ -1321,20 +1360,28 @@ final class AudioEngine {
             appDeviceRouting[pid] = targetUID
         }
 
-        var tapsToSwitch: [(app: AudioApp, tap: any ProcessTapControlling)] = []
-        for app in apps {
+        // Switches run one at a time, so audible apps go first. Idle taps move too, or their
+        // next playback would start on the old device; they have no audio to crossfade.
+        var streamingTaps: [(app: AudioApp, tap: any ProcessTapControlling, isIdle: Bool)] = []
+        var idleTaps: [(app: AudioApp, tap: any ProcessTapControlling, isIdle: Bool)] = []
+        for app in tappableApps {
             guard followsDefault.contains(app.id), let tap = taps[app.id] else { continue }
-            tapsToSwitch.append((app, tap))
+            if isStreaming(app) {
+                streamingTaps.append((app, tap, false))
+            } else {
+                idleTaps.append((app, tap, true))
+            }
         }
+        let tapsToSwitch = streamingTaps + idleTaps
         guard !tapsToSwitch.isEmpty else { return }
 
         Task { [weak self] in
             guard let self else { return }
             let profile = self.autoEQProfileForActivation(deviceUID: targetUID)
-            for (app, tap) in tapsToSwitch {
+            for (app, tap, isIdle) in tapsToSwitch {
                 do {
                     let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: true)
-                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: preferredTapSourceUID, autoEQProfile: profile)
+                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: preferredTapSourceUID, sourceDeviceDead: isIdle, autoEQProfile: profile)
                     self.applyTapOutputState(to: tap, for: app.id, deviceUIDs: [targetUID])
                     if profile == nil { self.applyAutoEQToTap(tap) }
                 } catch {
@@ -1818,7 +1865,7 @@ final class AudioEngine {
     }
 
     private func cleanupStaleTaps() {
-        let activePIDs = Set(apps.map { $0.id })
+        let activePIDs = Set(tappableApps.map { $0.id })
         let stalePIDs = Set(taps.keys).subtracting(activePIDs)
 
         // Cancel cleanup for PIDs that reappeared — but only if bundleID matches.
@@ -1827,7 +1874,7 @@ final class AudioEngine {
         for pid in activePIDs {
             guard let task = pendingCleanup[pid] else { continue }
 
-            let reappearedApp = apps.first { $0.id == pid }
+            let reappearedApp = tappableApps.first { $0.id == pid }
             let existingTap = taps[pid]
 
             if let reappearedApp, let existingTap,
@@ -1857,7 +1904,7 @@ final class AudioEngine {
                 guard !Task.isCancelled else { return }
 
                 // Double-check still stale
-                let currentPIDs = Set(self.apps.map { $0.id })
+                let currentPIDs = Set(self.tappableApps.map { $0.id })
                 guard !currentPIDs.contains(pid) else {
                     self.pendingCleanup.removeValue(forKey: pid)
                     return
@@ -1921,10 +1968,9 @@ final class AudioEngine {
                     guard tap.isHealthCheckEligible(minActiveSeconds: 5.0) else { continue }
 
                     // Only health-check apps that are actively streaming (isRunning=true).
-                    // Paused apps can still be present in activeApps for proactive tap setup,
-                    // but no callbacks while paused is normal — not a health signal.
-                    let isActivelyStreaming = self.apps.first { $0.id == pid }?
-                        .processObjectIDs.contains { $0.readProcessIsRunning() } ?? false
+                    // Idle taps are kept alive on purpose, and no callbacks while paused is
+                    // normal — not a health signal.
+                    let isActivelyStreaming = self.apps.contains { $0.id == pid }
                     guard isActivelyStreaming else {
                         consecutiveMisses[pid] = 0
                         continue
@@ -1968,7 +2014,7 @@ final class AudioEngine {
         tapRecoveryCooldownUntil[pid] = Date().addingTimeInterval(20)
 
         // Find the current AudioApp entry for this PID
-        guard let app = apps.first(where: { $0.id == pid }) else {
+        guard let app = tappableApps.first(where: { $0.id == pid }) else {
             logger.debug("No active app for PID \(pid), skipping tap recreation")
             appliedPIDs.remove(pid)
             return

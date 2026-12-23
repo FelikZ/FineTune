@@ -18,9 +18,12 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
     private(set) var activeApps: [AudioApp] = []
     var onAppsChanged: (([AudioApp]) -> Void)?
 
+    /// Kept current by the per-process listeners, with `recheckRunningStates()` as a safety net.
+    private var runningStates = ProcessRunningStates()
+
     /// Snapshot of the last fingerprint set — compared against the fresh set to detect changes.
-    /// Stored separately because recomputing from `activeApps` would read the current
-    /// `isRunning` state, making old == new and defeating the change detection.
+    /// Stored separately because recomputing from `activeApps` would use the current
+    /// running state, making old == new and defeating the change detection.
     private var previousFingerprints: Set<AppFingerprint> = []
 
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FineTune", category: "AudioProcessMonitor")
@@ -149,6 +152,10 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
         return nil
     }
 
+    func isStreaming(_ app: AudioApp) -> Bool {
+        runningStates.isRunning(anyOf: app.processObjectIDs)
+    }
+
     func start() {
         guard processListListenerBlock == nil else { return }
 
@@ -204,9 +211,23 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
                 // Lower intervals waste CPU at idle (#176).
                 try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled, let self else { return }
+                await self.recheckRunningStates()
+                guard !Task.isCancelled else { return }
                 self.refresh()
             }
         }
+    }
+
+    /// Re-reads every running state in case a notification was missed. Off the main thread:
+    /// the reads add up to hundreds of milliseconds, which would stall the volume keys.
+    private func recheckRunningStates() async {
+        let objectIDs = monitoredProcesses
+        let startRevision = runningStates.revision
+        let running = await Task.detached(priority: .utility) {
+            objectIDs.filter { $0.readProcessIsRunning() }
+        }.value
+        guard running != runningStates.running else { return }
+        runningStates.apply(running: running, ifStillAt: startRevision)
     }
 
     private func refresh() {
@@ -281,8 +302,8 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
 
             // Only fire callback if the app list actually changed (avoids churn from periodic refresh).
             // Must snapshot the previous fingerprint set — recomputing hasRunningProcess from the
-            // old activeApps list would read the CURRENT isRunning state, making old == new always.
-            let newSet = Set(sorted.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs, hasRunningProcess: $0.processObjectIDs.contains { $0.readProcessIsRunning() }) })
+            // old activeApps list would use the CURRENT running state, making old == new always.
+            let newSet = Set(sorted.map { AppFingerprint(pid: $0.id, objectIDs: $0.processObjectIDs, hasRunningProcess: isStreaming($0)) })
 
             activeApps = sorted
             if previousFingerprints != newSet {
@@ -322,7 +343,9 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                self?.refresh()
+                guard let self, self.monitoredProcesses.contains(objectID) else { return }
+                self.runningStates.record(objectID, isRunning: objectID.readProcessIsRunning())
+                self.refresh()
             }
         }
 
@@ -333,9 +356,14 @@ final class AudioProcessMonitor: AudioProcessMonitoring {
         } else {
             logger.warning("Failed to add isRunning listener for \(objectID): \(status)")
         }
+
+        // Read after subscribing, so a change in between can't be missed.
+        runningStates.record(objectID, isRunning: objectID.readProcessIsRunning())
     }
 
     private func removeProcessListener(for objectID: AudioObjectID) {
+        // Core Audio reuses object IDs, so a gone process must not leave its state behind.
+        runningStates.record(objectID, isRunning: false)
         guard let block = processListenerBlocks.removeValue(forKey: objectID) else { return }
 
         var address = AudioObjectPropertyAddress(
